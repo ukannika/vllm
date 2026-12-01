@@ -19,7 +19,7 @@ instead of embedding feature-specific logic directly.
 import functools
 import gc
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -917,14 +917,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         *args,
         skip_attn: bool = False,
         uniform_decode: bool = False,
-        context_len: int = 0,
+        context_len: int | Sequence[int] = 0,
         skip_eplb: bool = False,
         is_profile: bool = False,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
+        num_tokens_per_req: Sequence[int] | None = None,
+        route_tokens: bool = False,
+        force_eager: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """`num_tokens_per_req` and a sequence `context_len` give each dummy
+        request its own query length and context, e.g. decodes plus a prefill
+        chunk. `route_tokens` routes the dummy tokens to experts as real tokens
+        are, without the eager mode of `is_profile`. `force_eager` runs the
+        step without a CUDA graph even if one would take it."""
         if skip_attn and not is_profile:
             raise ValueError(
                 "skip_attn must only be True for initial memory profiling."
@@ -936,7 +944,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Adjust the dummy token count only when the expanded draft batch
         # would exceed the token budget.
         num_reqs = min(num_tokens, self.max_num_reqs)
-        if uniform_decode:
+        if num_tokens_per_req is not None:
+            assert not uniform_decode
+            num_reqs = len(num_tokens_per_req)
+            num_tokens = sum(num_tokens_per_req)
+            assert 0 < num_reqs <= self.max_num_reqs
+        elif uniform_decode:
             num_reqs = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
         elif self.speculator is not None:
@@ -959,12 +972,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Distribute the remainder evenly so no dummy request exceeds
         # ceil(num_tokens / num_reqs) <= max_model_len tokens.
 
-        num_tokens_per_request = [
-            num_tokens // num_reqs + (i >= num_reqs - num_tokens % num_reqs)
-            for i in range(num_reqs)
-        ]
+        if num_tokens_per_req is not None:
+            num_tokens_per_request = list(num_tokens_per_req)
+        else:
+            num_tokens_per_request = [
+                num_tokens // num_reqs + (i >= num_reqs - num_tokens % num_reqs)
+                for i in range(num_reqs)
+            ]
 
         assert sum(num_tokens_per_request) == num_tokens
+        if not isinstance(context_len, int):
+            context_len = np.asarray(context_len, dtype=np.int32)
+            assert len(context_len) == num_reqs
         num_scheduled_tokens = {
             f"_dummy_req_{i}": n for i, n in enumerate(num_tokens_per_request)
         }
@@ -1002,6 +1021,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 context_len=context_len,
                 valid_dummy_state_slots=valid_dummy_state_slots,
                 randomize_inputs=randomize_inputs,
+                dummy_num_tokens_per_req=(
+                    np.array(num_tokens_per_request, dtype=np.int32)
+                    if num_tokens_per_req is not None
+                    else None
+                ),
+                route_dummy_tokens=route_tokens,
+                force_eager=force_eager,
             )
         self.kv_connector.set_disabled(False)
 
@@ -1060,6 +1086,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     is_profile=is_profile,
                 )
             self.step_timing.drafter_end()
+        else:
+            self.step_timing.end_without_drafter()
 
         assert hidden_states is not None  # Last PP rank always has hidden_states
         sample_hidden_states = hidden_states[input_batch.logits_indices]
@@ -1228,6 +1256,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         # Release the profiling runs' activations, or the
                         # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
+                    if envs.VLLM_STEP_COST_PROFILE_PATH and not profile_only:
+                        self.profile_step_costs(envs.VLLM_STEP_COST_PROFILE_PATH)
+                        torch.accelerator.empty_cache()
                     self.kv_connector.reset_capture_state()
 
             # Warmup activations stay cached on the capture streams, which
@@ -1263,6 +1294,85 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ):
                 self._dummy_run(**batch, skip_eplb=True)
         self.adaptive_verification.set_initial_cost_curves(timings)
+
+    @torch.inference_mode()
+    def profile_step_costs(self, path: str) -> None:
+        """Time decode and prefill steps over the grid in `step_cost_profile`
+        (settings in `VLLM_STEP_COST_PROFILE_CONFIG`) and write the medians to
+        `path`."""
+        from vllm.distributed.parallel_state import get_world_group
+        from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
+        from vllm.v1.worker.gpu import step_cost_profile
+
+        assert self.cudagraph_manager is not None
+        config = step_cost_profile.ProfileConfig.from_json(
+            envs.VLLM_STEP_COST_PROFILE_CONFIG
+        )
+        token_graph_max = max(
+            self.vllm_config.compilation_config.cudagraph_capture_sizes or [0]
+        )
+        draft_slots = (
+            self.speculative_config.max_num_new_slots_for_drafting
+            if self.speculative_config is not None
+            else 0
+        )
+        kv_token_capacity = int(
+            get_max_concurrency_for_kv_cache_config(
+                self.vllm_config, self.kv_cache_config
+            )
+            * self.max_model_len
+        )
+        points = list(
+            step_cost_profile.step_points(
+                self.cudagraph_manager.captured_decode_shapes(),
+                self.decode_query_len,
+                self.max_num_tokens,
+                self.max_num_reqs,
+                draft_slots,
+                self.max_model_len,
+                kv_token_capacity,
+                token_graph_max,
+                config,
+            )
+        )
+        start = time.perf_counter()
+        rows = []
+        for point in points:
+            with self.step_timing.collect() as timings:
+                for _ in range(config.replays):
+                    self._dummy_run(
+                        **point.dummy_run_kwargs(),
+                        skip_eplb=True,
+                        randomize_inputs=True,
+                        route_tokens=True,
+                    )
+            rows.append(step_cost_profile.summarize(point, timings))
+        elapsed = time.perf_counter() - start
+        if get_world_group().rank == 0:
+            meta = {
+                "model": self.model_config.model,
+                "tensor_parallel_size": self.parallel_config.tensor_parallel_size,
+                "decode_query_len": self.decode_query_len,
+                "draft_slots": draft_slots,
+                "max_num_tokens": self.max_num_tokens,
+                "max_num_reqs": self.max_num_reqs,
+                "max_model_len": self.max_model_len,
+                "kv_token_capacity": kv_token_capacity,
+                "token_graph_max": token_graph_max,
+                "elapsed_s": elapsed,
+            }
+            step_cost_profile.write(path, meta, rows)
+            if config.report:
+                for line in step_cost_profile.report(
+                    rows, meta, config.report["tpot_ms"], config.report["accept"]
+                ):
+                    logger.info("Step cost report: %s", line)
+        logger.info(
+            "Step cost profile: %d points in %.0f s, written to %s",
+            len(points),
+            elapsed,
+            path,
+        )
 
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request
@@ -1869,9 +1979,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         dummy_run: bool = False,
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
-        context_len: int = 0,
+        context_len: int | np.ndarray = 0,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        dummy_num_tokens_per_req: np.ndarray | None = None,
+        route_dummy_tokens: bool = False,
+        force_eager: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
@@ -1938,7 +2051,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or force_eager,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -1993,6 +2106,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 cdiv(batch_desc.num_tokens, self.max_model_len),
             )
             dummy_num_reqs = min(needed_num_reqs, self.max_num_reqs)
+            if dummy_num_tokens_per_req is not None and dummy_num_reqs != len(
+                dummy_num_tokens_per_req
+            ):
+                raise ValueError(
+                    "Per-request dummy token counts need a batch without "
+                    f"request padding, got {dummy_num_reqs} slots for "
+                    f"{len(dummy_num_tokens_per_req)} requests."
+                )
             input_batch = InputBatch.make_dummy(
                 dummy_num_reqs,
                 batch_desc.num_tokens,
@@ -2000,7 +2121,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_query_len=batch_desc.max_query_len,
                 # Profiling and warmup must route the dummy tokens to experts
                 # so MoE memory is measured and MoE kernels are exercised.
-                is_padding=not is_profile,
+                is_padding=not (is_profile or route_dummy_tokens),
+                num_scheduled_tokens=dummy_num_tokens_per_req,
             )
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
@@ -2019,7 +2141,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 block_tables, slot_mappings = self.prepare_dummy_attn(
                     input_batch, valid_dummy_state_slots
                 )
-                if context_len:
+                if np.any(context_len):
                     if self.extensible_kv_cache is not None:
                         num_blocks = self.extensible_kv_cache.num_committed_blocks
                     else:
@@ -2164,7 +2286,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         self.step_timing.record_batch(
-            input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
+            input_batch,
+            batch_desc.cg_mode == CUDAGraphMode.FULL,
+            batch_desc.cg_mode.name,
         )
         self.step_timing.forward_start()
 

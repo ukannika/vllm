@@ -62,6 +62,9 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
+    VLLM_STEP_COST_PROFILE_PATH: str | None = None
+    VLLM_STEP_COST_PROFILE_CONFIG: str | None = None
+    VLLM_SLA_SCHEDULER_CONFIG: str | None = None
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
@@ -1135,6 +1138,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Clamped to max_model_len - query_len. Default: 8192 tokens
     "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
+    ),
+    # If set, time decode and prefill dummy steps over a grid of batch shapes
+    # and contexts after CUDA graph capture, and write the table as JSON to
+    # this path (from global rank 0).
+    "VLLM_STEP_COST_PROFILE_PATH": lambda: os.environ.get(
+        "VLLM_STEP_COST_PROFILE_PATH", None
+    ),
+    # JSON grid settings for VLLM_STEP_COST_PROFILE_PATH; see
+    # vllm.v1.worker.gpu.step_cost_profile.ProfileConfig for the keys.
+    "VLLM_STEP_COST_PROFILE_CONFIG": lambda: os.environ.get(
+        "VLLM_STEP_COST_PROFILE_CONFIG", None
+    ),
+    # JSON settings for vllm.v1.core.sched.sla_scheduler.SLAScheduler, e.g.
+    # '{"tpot_ms": 4.78, "profile_path": "/tmp/step_costs.json"}'.
+    "VLLM_SLA_SCHEDULER_CONFIG": lambda: os.environ.get(
+        "VLLM_SLA_SCHEDULER_CONFIG", None
     ),
     # If set, the OpenAI API server will stay alive even after the underlying
     # AsyncLLMEngine errors and stops serving requests
@@ -2536,6 +2555,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_USE_MODELSCOPE",
         "VLLM_RINGBUFFER_WARNING_INTERVAL",
         "VLLM_DEBUG_DUMP_PATH",
+        "VLLM_STEP_COST_PROFILE_PATH",
+        "VLLM_STEP_COST_PROFILE_CONFIG",
+        "VLLM_SLA_SCHEDULER_CONFIG",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
         # Runtime memory-plan persistence; does not affect compiled graphs.
